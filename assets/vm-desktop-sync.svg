@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Virtuelle Maschine">
+  <title>vm-desktop-sync – Virtuelle Maschine</title>
+  <!--
+    Standard-Icon für VMs und Icon des Einstellungsfensters.
+
+    Das Motiv ist das bekannte Zeichen der VM-Software (Monitor mit
+    Start-Dreieck), damit man sieht, welches Programm sich öffnet –
+    gezeichnet im eigenen Icon-Design: abgerundetes Quadrat mit dem
+    Verlauf #0e8af6 -> #0047a7, Motiv in Weiß.
+  -->
+  <defs>
+    <!-- userSpaceOnUse: Bildschirm und Hintergrund greifen auf denselben
+         Verlauf über die volle Fläche zu und passen so exakt zusammen. -->
+    <linearGradient id="grund" gradientUnits="userSpaceOnUse"
+                    x1="0" y1="0" x2="0" y2="512">
+      <stop offset="0" stop-color="#0e8af6"/>
+      <stop offset="1" stop-color="#0047a7"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="115" fill="url(#grund)"/>
+
+  <!-- Monitorgehäuse -->
+  <rect x="92" y="116" width="328" height="218" rx="28" fill="#fff"/>
+
+  <!-- Bildschirm in der Farbe des Untergrunds. Der Rahmen ist kräftig
+       genug, dass er auch bei 24 Pixeln noch als Rahmen lesbar bleibt. -->
+  <rect x="122" y="146" width="268" height="158" rx="10" fill="url(#grund)"/>
+
+  <!-- Start-Dreieck, optisch zentriert (leicht nach rechts versetzt,
+       weil ein Dreieck seinen Schwerpunkt nicht in der Mitte hat). -->
+  <path d="M232 181 Q226 177 226 185 L226 265 Q226 273 232 269 L298 230 Q304 225 298 220 Z"
+        fill="#fff"/>
+
+  <!-- Standfuß -->
+  <rect x="234" y="334" width="44" height="40" fill="#fff"/>
+  <rect x="170" y="368" width="172" height="28" rx="14" fill="#fff"/>
+</svg>

@@ -1,0 +1,1015 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+vm-desktop-sync – Schreibtisch-Icons für die „Virtuelle Maschinenverwaltung“ (virt-manager).
+
+Benötigt: virt-manager mit libvirt und QEMU/KVM.
+
+Befehle:
+  vm-desktop-sync            Einstellungsfenster öffnen (wie "gui")
+  vm-desktop-sync gui        Einstellungsfenster öffnen
+  vm-desktop-sync sync       Icons einmal abgleichen
+  vm-desktop-sync watch      Dauerhaft auf neue/gelöschte VMs reagieren (für den Dienst)
+  vm-desktop-sync start VM   VM starten (falls aus) und ihr Fenster öffnen
+  vm-desktop-sync suggest VM Distribution erkennen und Logo-Vorschläge im Netz suchen
+
+Lizenz: GPL-3.0-or-later
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from functools import partial
+from html.parser import HTMLParser
+
+VERSION = "1.2"
+APP = "vm-desktop-sync"
+APP_TITLE = "VM-Schreibtisch-Icons"
+CONN = os.environ.get("VM_DESKTOP_SYNC_CONNECT", "qemu:///system")
+MARK = "X-VM-Desktop-Sync=true"
+FILE_PREFIX = "vm-"
+
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), APP)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+DEFAULT_ICON = "vm-desktop-sync"   # eigenes Icon, installiert nach ~/.local/share/icons/hicolor
+DEFAULT_CONFIG = {"default_icon": DEFAULT_ICON, "auto_new": True, "vms": {}}
+ICON_DIR = os.path.join(
+    os.environ.get("XDG_DATA_HOME", os.path.expanduser("~/.local/share")), APP, "icons")
+USER_AGENT = f"{APP}/{VERSION} (+https://github.com/Stephan-Lefty/vm-desktop-sync)"
+MAX_DOWNLOAD = 3 * 1024 * 1024
+
+# Stichwort im VM-Namen bzw. libosinfo-Kennung -> (Anzeigename, Simple-Icons-Slug, Webseite)
+DISTROS = {
+    "arch": ("Arch Linux", "archlinux", "archlinux.org"),
+    "archlinux": ("Arch Linux", "archlinux", "archlinux.org"),
+    "manjaro": ("Manjaro", "manjaro", "manjaro.org"),
+    "endeavouros": ("EndeavourOS", "endeavouros", "endeavouros.com"),
+    "garuda": ("Garuda Linux", "garudalinux", "garudalinux.org"),
+    "cachyos": ("CachyOS", "cachyos", "cachyos.org"),
+    "debian": ("Debian", "debian", "debian.org"),
+    "ubuntu": ("Ubuntu", "ubuntu", "ubuntu.com"),
+    "kubuntu": ("Kubuntu", "kubuntu", "kubuntu.org"),
+    "xubuntu": ("Xubuntu", "xubuntu", "xubuntu.org"),
+    "lubuntu": ("Lubuntu", "lubuntu", "lubuntu.me"),
+    "mint": ("Linux Mint", "linuxmint", "linuxmint.com"),
+    "linuxmint": ("Linux Mint", "linuxmint", "linuxmint.com"),
+    "fedora": ("Fedora", "fedora", "fedoraproject.org"),
+    "opensuse": ("openSUSE", "opensuse", "opensuse.org"),
+    "suse": ("openSUSE", "opensuse", "opensuse.org"),
+    "tumbleweed": ("openSUSE", "opensuse", "opensuse.org"),
+    "leap": ("openSUSE", "opensuse", "opensuse.org"),
+    "kali": ("Kali Linux", "kalilinux", "kali.org"),
+    "popos": ("Pop!_OS", "popos", "system76.com"),
+    "elementary": ("elementary OS", "elementary", "elementary.io"),
+    "zorin": ("Zorin OS", "zorin", "zorin.com"),
+    "gentoo": ("Gentoo", "gentoo", "gentoo.org"),
+    "nixos": ("NixOS", "nixos", "nixos.org"),
+    "alpine": ("Alpine Linux", "alpinelinux", "alpinelinux.org"),
+    "rocky": ("Rocky Linux", "rockylinux", "rockylinux.org"),
+    "alma": ("AlmaLinux", "almalinux", "almalinux.org"),
+    "almalinux": ("AlmaLinux", "almalinux", "almalinux.org"),
+    "centos": ("CentOS", "centos", "centos.org"),
+    "rhel": ("Red Hat Enterprise Linux", "redhat", "redhat.com"),
+    "redhat": ("Red Hat Enterprise Linux", "redhat", "redhat.com"),
+    "void": ("Void Linux", "voidlinux", "voidlinux.org"),
+    "mx": ("MX Linux", "mxlinux", "mxlinux.org"),
+    "mxlinux": ("MX Linux", "mxlinux", "mxlinux.org"),
+    "deepin": ("deepin", "deepin", "deepin.org"),
+    "solus": ("Solus", "solus", "getsol.us"),
+    "slackware": ("Slackware", "slackware", "slackware.com"),
+    "freebsd": ("FreeBSD", "freebsd", "freebsd.org"),
+    "openbsd": ("OpenBSD", "openbsd", "openbsd.org"),
+    "tails": ("Tails", "tails", "tails.net"),
+    "qubes": ("Qubes OS", "qubesos", "qubes-os.org"),
+    "bazzite": ("Bazzite", "bazzite", "bazzite.gg"),
+    "guideos": ("GuideOS", "", "guideos.de/download/"),   # dort: Logos zur freien Verwendung
+    "win": ("Windows", "windows", "microsoft.com"),
+    "windows": ("Windows", "windows", "microsoft.com"),
+}
+# Wörter in VM-Namen, die keine Distribution bezeichnen
+IGNORE_WORDS = {"fw", "vm", "test", "linux", "os", "gnome", "kde", "plasma", "xfce",
+                "cinnamon", "mate", "lxqt", "budgie", "desktop", "server", "neu", "new"}
+
+
+# --------------------------------------------------------------------------
+# Konfiguration
+# --------------------------------------------------------------------------
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            cfg.update(data)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        print(f"{APP}: Konfiguration nicht lesbar ({e}), nutze Standardwerte",
+              file=sys.stderr)
+    if not isinstance(cfg.get("vms"), dict):
+        cfg["vms"] = {}
+    if not cfg.get("default_icon"):
+        cfg["default_icon"] = DEFAULT_CONFIG["default_icon"]
+    # Umstieg von Version 1.0/1.1: dort war das Programm-Icon von virt-manager
+    # der Standard. Einmalig auf das eigene Icon umstellen – wer danach bewusst
+    # wieder virt-manager wählt, behält es.
+    if not cfg.get("icon_v2"):
+        if cfg.get("default_icon") == "virt-manager":
+            cfg["default_icon"] = DEFAULT_ICON
+        cfg["icon_v2"] = True
+    return cfg
+
+
+def save_config(cfg):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = CONFIG_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, CONFIG_FILE)
+
+
+# --------------------------------------------------------------------------
+# Hilfsfunktionen
+# --------------------------------------------------------------------------
+
+def self_path():
+    return os.path.realpath(sys.argv[0])
+
+
+def desktop_dir():
+    """Schreibtisch-Ordner nach XDG – auch ohne das Programm xdg-user-dir."""
+    try:
+        out = subprocess.run(["xdg-user-dir", "DESKTOP"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        if out and os.path.isdir(out):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    # Fallback: user-dirs.dirs selbst lesen (z. B. XDG_DESKTOP_DIR="$HOME/Schreibtisch")
+    dirs = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                        "user-dirs.dirs")
+    try:
+        with open(dirs, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r'\s*XDG_DESKTOP_DIR\s*=\s*"(.*)"', line)
+                if m:
+                    path = m.group(1).replace("$HOME", os.path.expanduser("~"))
+                    if os.path.isdir(path):
+                        return path
+    except OSError:
+        pass
+    return os.path.expanduser("~/Desktop")
+
+
+def list_vms():
+    """Liefert alle VM-Namen. Wirft RuntimeError, wenn libvirt nicht erreichbar ist."""
+    try:
+        r = subprocess.run(["virsh", "-c", CONN, "list", "--all", "--name"],
+                           capture_output=True, text=True, timeout=30)
+    except FileNotFoundError:
+        raise RuntimeError("virsh wurde nicht gefunden (Paket libvirt installiert?)")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("libvirt antwortet nicht")
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or "virsh ist fehlgeschlagen")
+    return [line.strip() for line in r.stdout.splitlines() if line.strip()]
+
+
+def desktop_filename(vm):
+    return FILE_PREFIX + re.sub(r"[^A-Za-z0-9._-]", "_", vm) + ".desktop"
+
+
+def _exec_arg(s):
+    """Quotet ein Argument für die Exec-Zeile nach der Desktop-Entry-Spezifikation."""
+    for c in '\\"`$':
+        s = s.replace(c, "\\" + c)
+    s = s.replace("\\", "\\\\")      # String-Ebene: Backslashes verdoppeln
+    s = s.replace("%", "%%")
+    return '"' + s + '"'
+
+
+def _value(s):
+    return s.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+
+
+def desktop_entry(vm, icon):
+    return "\n".join([
+        "[Desktop Entry]",
+        "Type=Application",
+        f"Name={_value(vm)}",
+        f"Comment={_value('VM ' + vm + ' starten und Konsole öffnen')}",
+        f"Exec={_exec_arg(self_path())} start {_exec_arg(vm)}",
+        f"Icon={_value(icon)}",
+        "Terminal=false",
+        "Categories=System;Emulator;",
+        MARK,
+        "",
+    ])
+
+
+def _is_ours(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return MARK in f.read().splitlines()
+    except OSError:
+        return False
+
+
+# --------------------------------------------------------------------------
+# Abgleich
+# --------------------------------------------------------------------------
+
+def sync(cfg=None):
+    """Bringt Konfiguration und Schreibtisch-Icons auf den Stand der VMs."""
+    if cfg is None:
+        cfg = load_config()
+    vms = list_vms()   # bei Fehler hier abbrechen – nichts löschen
+
+    changed = False
+    for vm in vms:
+        if vm not in cfg["vms"]:
+            cfg["vms"][vm] = {"enabled": bool(cfg.get("auto_new", True)), "icon": ""}
+            changed = True
+    for vm in list(cfg["vms"]):
+        if vm not in vms:
+            del cfg["vms"][vm]
+            changed = True
+    if changed:
+        save_config(cfg)
+
+    desk = desktop_dir()
+    os.makedirs(desk, exist_ok=True)
+
+    want = {}
+    for vm in vms:
+        entry = cfg["vms"][vm]
+        if entry.get("enabled"):
+            icon = entry.get("icon") or cfg["default_icon"]
+            want[os.path.join(desk, desktop_filename(vm))] = desktop_entry(vm, icon)
+
+    for path, content in want.items():
+        try:
+            with open(path, encoding="utf-8") as f:
+                old = f.read()
+        except OSError:
+            old = None
+        if old == content:
+            continue
+        if old is not None and MARK not in old.splitlines():
+            continue   # fremde Datei mit gleichem Namen – nicht anfassen
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+        os.chmod(path, 0o755)
+        if shutil.which("gio"):
+            subprocess.run(["gio", "set", path, "metadata::trusted", "true"],
+                           capture_output=True)
+
+    for name in os.listdir(desk):
+        if not (name.startswith(FILE_PREFIX) and name.endswith(".desktop")):
+            continue
+        path = os.path.join(desk, name)
+        if path not in want and _is_ours(path):
+            os.remove(path)
+    cleanup_icons(cfg)
+    return cfg
+
+
+def _single_instance():
+    """Verhindert, dass der Hintergrunddienst doppelt läuft (systemd und Autostart)."""
+    import fcntl
+    rundir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    path = os.path.join(rundir, f"{APP}-{os.getuid()}.lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd   # offen halten, solange der Prozess läuft
+
+
+def watch():
+    """Reagiert dauerhaft auf angelegte/gelöschte VMs.
+
+    Läuft als systemd-Benutzerdienst oder – auf Systemen ohne systemd – über
+    XDG-Autostart. Bricht die Verbindung zu libvirt ab (z. B. Neustart von
+    libvirtd), wird sie nach kurzer Pause neu aufgebaut.
+    """
+    lock = _single_instance()
+    if lock is None:
+        print(f"{APP}: läuft bereits", file=sys.stderr)
+        return 0
+
+    def safe_sync():
+        try:
+            sync()
+        except Exception as e:  # noqa: BLE001
+            print(f"{APP}: Abgleich fehlgeschlagen: {e}", file=sys.stderr, flush=True)
+
+    cmd = ["virsh", "-c", CONN, "event", "--all", "--loop", "--event", "lifecycle"]
+    if shutil.which("stdbuf"):
+        cmd = ["stdbuf", "-oL"] + cmd
+    while True:
+        safe_sync()
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
+            for line in proc.stdout:
+                if "Defined" in line or "Undefined" in line:
+                    safe_sync()
+            rc = proc.wait()
+            print(f"{APP}: Verbindung zu libvirt beendet (Code {rc}), neuer Versuch in 10 s",
+                  file=sys.stderr, flush=True)
+        except OSError as e:
+            print(f"{APP}: virsh nicht startbar ({e}), neuer Versuch in 60 s",
+                  file=sys.stderr, flush=True)
+            time.sleep(50)
+        time.sleep(10)
+
+
+def _notify_error(msg):
+    print(f"{APP}: {msg}", file=sys.stderr)
+    for tool in (["notify-send", "-i", "dialog-error", APP_TITLE, msg],
+                 ["kdialog", "--error", msg], ["zenity", "--error", "--text", msg]):
+        if shutil.which(tool[0]):
+            subprocess.run(tool)
+            return
+
+
+def virt_manager_cmd():
+    """Befehl für die Virtuelle Maschinenverwaltung – Systempaket oder Flatpak."""
+    if shutil.which("virt-manager"):
+        return ["virt-manager"]
+    if shutil.which("flatpak") and subprocess.run(
+            ["flatpak", "info", "org.virt_manager.virt-manager"],
+            capture_output=True).returncode == 0:
+        return ["flatpak", "run", "org.virt_manager.virt-manager"]
+    return None
+
+
+def start_vm(vm):
+    vmm = virt_manager_cmd()
+    if vmm is None:
+        _notify_error("Die „Virtuelle Maschinenverwaltung“ (virt-manager) ist nicht "
+                      "installiert. Bitte das Paket virt-manager installieren.")
+        return 1
+    subprocess.run(["virsh", "-c", CONN, "start", vm], capture_output=True)
+    os.execvp(vmm[0], vmm + ["--connect", CONN, "--show-domain-console", vm])
+
+
+# --------------------------------------------------------------------------
+# Distribution erkennen und Logos suchen
+# --------------------------------------------------------------------------
+
+def _libosinfo_id(vm):
+    try:
+        r = subprocess.run(["virsh", "-c", CONN, "dumpxml", vm],
+                           capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    m = re.search(r'<libosinfo:os\s+id="([^"]+)"', r.stdout or "")
+    return m.group(1) if m else ""
+
+
+def detect_distro(vm, osinfo_id=None):
+    """Ermittelt Suchbegriff, Simple-Icons-Slug und Webseite für eine VM.
+
+    Reihenfolge: bekanntes Stichwort im VM-Namen, dann die libosinfo-Kennung
+    der VM (z. B. http://debian.org/debian/13), sonst der VM-Name selbst.
+    """
+    if osinfo_id is None:
+        osinfo_id = _libosinfo_id(vm)
+    words = re.findall(r"[a-z]+", vm.lower())
+    joined = re.sub(r"[^a-z0-9]", "", vm.lower())
+
+    for w in words:
+        if w in DISTROS:
+            name, slug, site = DISTROS[w]
+            return {"term": name, "key": w, "slug": slug, "website": site,
+                    "source": "VM-Name"}
+    for key in sorted(DISTROS, key=len, reverse=True):   # z. B. "GuideOS1.1" -> guideos
+        if len(key) >= 5 and key in joined:
+            name, slug, site = DISTROS[key]
+            return {"term": name, "key": key, "slug": slug, "website": site,
+                    "source": "VM-Name"}
+
+    if osinfo_id:
+        u = urllib.parse.urlparse(osinfo_id)
+        host = (u.netloc or "").lower()
+        parts = [p for p in u.path.split("/") if p]
+        key = parts[0].lower() if parts else host.split(".")[0]
+        if key in DISTROS:
+            name, slug, site = DISTROS[key]
+            return {"term": name, "key": key, "slug": slug, "website": site,
+                    "source": "libosinfo"}
+        return {"term": key, "key": key, "slug": key, "website": host,
+                "source": "libosinfo"}
+
+    rest = [w for w in words if w not in IGNORE_WORDS and not w.isdigit()]
+    term = rest[0] if rest else (words[0] if words else vm)
+    return {"term": term, "key": term, "slug": term, "website": "", "source": "VM-Name"}
+
+
+def theme_icon_names(info):
+    """Mögliche Namen passender Symbole im lokalen Icon-Theme."""
+    names = []
+    for k in dict.fromkeys(filter(None, [info.get("key"), info.get("slug")])):
+        names += [f"distributor-logo-{k}", f"{k}-logo", f"start-here-{k}", k]
+    return list(dict.fromkeys(names))
+
+
+def _download(url, limit=MAX_DOWNLOAD, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = resp.read(limit + 1)
+        ctype = resp.headers.get("Content-Type", "")
+    if len(data) > limit:
+        raise ValueError("Datei zu groß")
+    return data, ctype
+
+
+def _guess_ext(url, ctype, data):
+    head = data[:512].lstrip().lower()
+    if b"<svg" in head or "svg" in ctype:
+        return "svg"
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:4] == b"\x00\x00\x01\x00":
+        return "ico"
+    if data[:4] == b"GIF8":
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower().lstrip(".")
+    return ext or "png"
+
+
+class _IconLinkParser(HTMLParser):
+    """Sammelt Icon- und Logo-Bilder aus dem HTML einer Webseite."""
+
+    def __init__(self):
+        super().__init__()
+        self.found = []   # (Priorität, url)
+
+    def handle_starttag(self, tag, attrs):
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "link" and a.get("href"):
+            rel = a.get("rel", "").lower()
+            if "icon" in rel:
+                size = 0
+                m = re.match(r"(\d+)x\d+", a.get("sizes", ""))
+                if m:
+                    size = int(m.group(1))
+                prio = 1000 if a["href"].lower().endswith(".svg") or "svg" in a.get("type", "") \
+                    else size + (150 if "apple-touch" in rel else 0)
+                self.found.append((prio, a["href"]))
+        elif tag == "meta" and a.get("content"):
+            if a.get("name", "").lower() == "msapplication-tileimage":
+                self.found.append((300, a["content"]))
+        elif tag == "img":
+            src = a.get("src") or a.get("data-src") or ""
+            meta = " ".join([src, a.get("class", ""), a.get("alt", ""), a.get("id", "")]).lower()
+            if src and "logo" in meta:
+                self.found.append((500, src))
+        elif tag == "a" and a.get("href"):
+            # verlinkte Logo-Dateien, z. B. "Logo zur freien Verwendung" auf Download-Seiten
+            href = a["href"]
+            path = urllib.parse.urlparse(href).path.lower()
+            if "logo" in path and path.endswith((".svg", ".png", ".webp")):
+                if path.endswith(".svg"):
+                    prio = 1100
+                else:
+                    m = re.search(r"(\d+)x\d+", path)
+                    size = int(m.group(1)) if m else 200
+                    # quadratische Logos um 256 px bevorzugen, ohne Schriftzug zuerst
+                    prio = 900 - abs(size - 256) // 8 - (40 if "schrift" in path else 0)
+                self.found.append((prio, href))
+
+
+def suggest_online(info, emit=lambda cand: None, cancelled=lambda: False):
+    """Sucht Logo-Vorschläge im Netz.
+
+    Jeder Treffer ist ein dict(label, source, url, data, ext) und wird sofort an
+    emit() übergeben. Fehler einzelner Quellen werden übersprungen.
+    """
+    results, seen = [], set()
+
+    def add(label, source, url, data, ext):
+        h = hashlib.sha1(data).hexdigest()
+        if h in seen:
+            return
+        seen.add(h)
+        cand = {"label": label, "source": source, "url": url, "data": data, "ext": ext}
+        results.append(cand)
+        emit(cand)
+
+    term = (info.get("term") or "").strip()
+
+    # 1) Simple Icons – freie Markenlogos (CC0) für bekannte Distributionen
+    slugs = [info.get("slug") or "", re.sub(r"[^a-z0-9]", "", term.lower())]
+    for slug in dict.fromkeys(s for s in slugs if s):
+        if cancelled():
+            return results
+        url = f"https://cdn.simpleicons.org/{slug}"
+        try:
+            data, ctype = _download(url)
+            if b"<svg" in data[:512]:
+                add(term or slug, "Simple Icons", url, data, "svg")
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2) Webseite der Distribution – Favicons, Touch-Icons, Logos
+    site = (info.get("website") or "").strip()
+    if site and not cancelled():
+        base = site if re.match(r"https?://", site) else "https://" + site
+        try:
+            page, _ = _download(base, limit=2 * 1024 * 1024)
+            p = _IconLinkParser()
+            p.feed(page.decode("utf-8", errors="replace"))
+            urls = [urllib.parse.urljoin(base, u) for _, u in sorted(p.found, key=lambda x: -x[0])]
+        except Exception:  # noqa: BLE001
+            urls = []
+        urls.append(urllib.parse.urljoin(base, "/favicon.ico"))
+        host = urllib.parse.urlparse(base).netloc
+        for url in list(dict.fromkeys(urls))[:12]:
+            if cancelled():
+                return results
+            try:
+                data, ctype = _download(url)
+                add(host, "Webseite", url, data, _guess_ext(url, ctype, data))
+            except Exception:  # noqa: BLE001
+                pass
+
+    # 3) Wikimedia Commons – Bildersuche nach "<Begriff> logo"
+    if term and not cancelled():
+        q = urllib.parse.urlencode({
+            "action": "query", "format": "json", "generator": "search",
+            "gsrsearch": f"{term} logo", "gsrnamespace": "6", "gsrlimit": "8",
+            "prop": "imageinfo", "iiprop": "url|mime", "iiurlwidth": "256"})
+        try:
+            raw, _ = _download("https://commons.wikimedia.org/w/api.php?" + q)
+            pages = json.loads(raw.decode("utf-8")).get("query", {}).get("pages", {})
+            items = sorted(pages.values(), key=lambda p: p.get("index", 99))
+        except Exception:  # noqa: BLE001
+            items = []
+        for page in items:
+            if cancelled():
+                return results
+            info_list = page.get("imageinfo") or [{}]
+            url = info_list[0].get("thumburl") or info_list[0].get("url")
+            if not url:
+                continue
+            try:
+                data, ctype = _download(url)
+                title = page.get("title", "").removeprefix("File:").removeprefix("Datei:")
+                add(title[:40], "Wikimedia Commons", url, data, _guess_ext(url, ctype, data))
+            except Exception:  # noqa: BLE001
+                pass
+    return results
+
+
+def store_icon(vm, data, ext):
+    """Speichert ein Icon dauerhaft und gibt den Pfad zurück."""
+    os.makedirs(ICON_DIR, exist_ok=True)
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", vm)
+    path = os.path.join(ICON_DIR, f"{safe}-{hashlib.sha1(data).hexdigest()[:10]}.{ext}")
+    with open(path, "wb") as f:
+        f.write(data)
+    return path
+
+
+def cleanup_icons(cfg):
+    """Entfernt heruntergeladene Icons, die keiner VM mehr zugeordnet sind."""
+    if not os.path.isdir(ICON_DIR):
+        return
+    used = {os.path.realpath(e.get("icon", "")) for e in cfg["vms"].values() if e.get("icon")}
+    used.add(os.path.realpath(cfg.get("default_icon", "")))
+    for name in os.listdir(ICON_DIR):
+        path = os.path.join(ICON_DIR, name)
+        if os.path.realpath(path) not in used:
+            try:
+                if time.time() - os.path.getmtime(path) < 120:
+                    continue   # gerade erst gespeichert – Konfiguration folgt gleich
+                os.remove(path)
+            except OSError:
+                pass
+
+
+def cmd_suggest(vm):
+    info = detect_distro(vm)
+    print(f"VM:          {vm}")
+    print(f"Erkannt:     {info['term']}  (aus {info['source']})")
+    print(f"Webseite:    {info['website'] or '–'}")
+    print("Suche im Netz …")
+    res = suggest_online(info, emit=lambda c: print(
+        f"  [{c['source']}] {c['ext']:4} {len(c['data']):>7} Bytes  {c['url']}"))
+    if not res:
+        print("  Keine Treffer (keine Internetverbindung?)")
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Einstellungsfenster
+# --------------------------------------------------------------------------
+
+def gui():
+    try:
+        from PyQt6 import QtCore, QtGui, QtWidgets
+    except ImportError:
+        try:
+            from PySide6 import QtCore, QtGui, QtWidgets
+        except ImportError:
+            _notify_error("Für das Einstellungsfenster wird PyQt6 benötigt.\n"
+                          "Arch/Manjaro: sudo pacman -S python-pyqt6\n"
+                          "Debian/Ubuntu: sudo apt install python3-pyqt6\n"
+                          "Fedora: sudo dnf install python3-pyqt6\n"
+                          "openSUSE: sudo zypper install python3-PyQt6")
+            return 1
+
+    def make_icon(spec):
+        fallback = QtGui.QIcon.fromTheme("computer")
+        if not spec:
+            return fallback
+        if os.path.isabs(spec):
+            ic = QtGui.QIcon(spec)
+            return ic if not ic.isNull() else fallback
+        ic = QtGui.QIcon.fromTheme(spec)
+        return ic if not ic.isNull() else fallback
+
+    Signal = getattr(QtCore, "pyqtSignal", None) or getattr(QtCore, "Signal")
+
+    class _Bridge(QtCore.QObject):
+        found = Signal(object)
+        done = Signal()
+
+    class SuggestDialog(QtWidgets.QDialog):
+        """Erkennt die Distribution einer VM und zeigt Logo-Vorschläge zur Auswahl."""
+
+        def __init__(self, parent, vm):
+            super().__init__(parent)
+            self.vm = vm
+            self.result_icon = None
+            self._run = 0
+            self.setWindowTitle(f"Logo für „{vm}“ suchen")
+            self.resize(620, 480)
+
+            info = detect_distro(vm)
+            lay = QtWidgets.QVBoxLayout(self)
+            self.info_label = QtWidgets.QLabel(
+                f"Erkannt: <b>{info['term']}</b> (aus {info['source']})")
+            lay.addWidget(self.info_label)
+
+            form = QtWidgets.QGridLayout()
+            form.addWidget(QtWidgets.QLabel("Suchbegriff:"), 0, 0)
+            self.term_edit = QtWidgets.QLineEdit(info["term"])
+            form.addWidget(self.term_edit, 0, 1)
+            form.addWidget(QtWidgets.QLabel("Webseite:"), 1, 0)
+            self.site_edit = QtWidgets.QLineEdit(info["website"])
+            self.site_edit.setPlaceholderText("z. B. guideos.de (optional)")
+            form.addWidget(self.site_edit, 1, 1)
+            self.search_btn = QtWidgets.QPushButton(make_icon("edit-find"), "Suchen")
+            self.search_btn.clicked.connect(self.search)
+            form.addWidget(self.search_btn, 0, 2, 2, 1)
+            lay.addLayout(form)
+            self.term_edit.returnPressed.connect(self.search)
+            self.site_edit.returnPressed.connect(self.search)
+            self._info = info
+
+            self.list = QtWidgets.QListWidget()
+            self.list.setViewMode(QtWidgets.QListView.ViewMode.IconMode)
+            self.list.setIconSize(QtCore.QSize(72, 72))
+            self.list.setGridSize(QtCore.QSize(130, 120))
+            self.list.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)
+            self.list.setMovement(QtWidgets.QListView.Movement.Static)
+            self.list.setWordWrap(True)
+            self.list.itemSelectionChanged.connect(self._selection_changed)
+            self.list.itemDoubleClicked.connect(lambda _i: self.accept())
+            lay.addWidget(self.list, 1)
+
+            self.status = QtWidgets.QLabel("")
+            self.status.setStyleSheet("color: gray")
+            lay.addWidget(self.status)
+
+            bb = QtWidgets.QDialogButtonBox()
+            self.ok_btn = bb.addButton("Übernehmen",
+                                       QtWidgets.QDialogButtonBox.ButtonRole.AcceptRole)
+            bb.addButton("Abbrechen", QtWidgets.QDialogButtonBox.ButtonRole.RejectRole)
+            self.ok_btn.setEnabled(False)
+            bb.accepted.connect(self.accept)
+            bb.rejected.connect(self.reject)
+            lay.addWidget(bb)
+
+            self.search()
+
+        def _add_item(self, icon, label, payload):
+            item = QtWidgets.QListWidgetItem(icon, label)
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, payload)
+            item.setToolTip(payload.get("url") or payload.get("theme", ""))
+            self.list.addItem(item)
+
+        def search(self):
+            self._run += 1
+            run = self._run
+            self.list.clear()
+            info = dict(self._info)
+            term = self.term_edit.text().strip()
+            if term != self._info["term"]:
+                key = re.sub(r"[^a-z0-9]", "", term.lower())
+                info.update({"term": term, "key": key,
+                             "slug": DISTROS.get(key, ("", key, ""))[1] or key})
+            info["website"] = self.site_edit.text().strip()
+
+            # lokales Icon-Theme zuerst (sofort, ohne Netz)
+            for name in theme_icon_names(info):
+                if QtGui.QIcon.hasThemeIcon(name):
+                    self._add_item(QtGui.QIcon.fromTheme(name), f"{name}\nIcon-Theme",
+                                   {"theme": name})
+
+            self.status.setText("Suche im Netz …")
+            self.search_btn.setEnabled(False)
+            bridge = _Bridge()
+            bridge.found.connect(lambda c, r=run: self._found(c, r))
+            bridge.done.connect(lambda r=run: self._done(r))
+            self._bridge = bridge   # Referenz halten
+
+            def worker():
+                suggest_online(info, emit=bridge.found.emit,
+                               cancelled=lambda: run != self._run)
+                bridge.done.emit()
+
+            threading.Thread(target=worker, daemon=True).start()
+
+        def _found(self, cand, run):
+            if run != self._run:
+                return
+            pm = QtGui.QPixmap()
+            if not pm.loadFromData(cand["data"]) or pm.isNull():
+                return   # Format nicht darstellbar
+            label = f"{cand['label']}\n{cand['source']}"
+            if cand["ext"] != "svg":
+                label += f"\n{pm.width()}×{pm.height()}"
+            self._add_item(QtGui.QIcon(pm), label, cand)
+
+        def _done(self, run):
+            if run != self._run:
+                return
+            self.search_btn.setEnabled(True)
+            n = self.list.count()
+            self.status.setText(
+                f"{n} Vorschlag/Vorschläge – Doppelklick übernimmt" if n else
+                "Nichts gefunden. Anderen Suchbegriff oder die Webseite der "
+                "Distribution eintragen und erneut suchen.")
+
+        def _selection_changed(self):
+            self.ok_btn.setEnabled(bool(self.list.selectedItems()))
+
+        def accept(self):
+            items = self.list.selectedItems()
+            if not items:
+                return
+            cand = items[0].data(QtCore.Qt.ItemDataRole.UserRole)
+            if cand.get("theme"):
+                self.result_icon = cand["theme"]
+            elif cand["ext"] == "svg":
+                self.result_icon = store_icon(self.vm, cand["data"], "svg")
+            else:
+                img = QtGui.QImage()
+                img.loadFromData(cand["data"])
+                if img.width() > 256 or img.height() > 256:
+                    img = img.scaled(256, 256, QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                                     QtCore.Qt.TransformationMode.SmoothTransformation)
+                buf = QtCore.QBuffer()
+                buf.open(QtCore.QIODevice.OpenModeFlag.WriteOnly)
+                img.save(buf, "PNG")
+                self.result_icon = store_icon(self.vm, bytes(buf.data()), "png")
+            self._run += 1   # laufende Suche verwerfen
+            super().accept()
+
+        def reject(self):
+            self._run += 1
+            super().reject()
+
+    class Window(QtWidgets.QWidget):
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle(APP_TITLE)
+            self.setWindowIcon(make_icon(DEFAULT_ICON))
+            self.resize(520, 440)
+            self.cfg = load_config()
+
+            outer = QtWidgets.QVBoxLayout(self)
+            head = QtWidgets.QLabel(
+                "<b>Welche VMs sollen auf dem Schreibtisch liegen?</b><br>"
+                "Haken setzen = Icon erscheint. Auf das Symbol klicken = Icon wählen.")
+            head.setWordWrap(True)
+            outer.addWidget(head)
+
+            self.area = QtWidgets.QScrollArea()
+            self.area.setWidgetResizable(True)
+            outer.addWidget(self.area, 1)
+
+            box = QtWidgets.QGroupBox("Allgemein")
+            form = QtWidgets.QGridLayout(box)
+            form.addWidget(QtWidgets.QLabel("Standard-Icon:"), 0, 0)
+            self.default_btn = self._icon_button(None)
+            form.addWidget(self.default_btn, 0, 1)
+            form.setColumnStretch(2, 1)
+            self.auto_cb = QtWidgets.QCheckBox(
+                "Neue VMs automatisch auf den Schreibtisch legen")
+            self.auto_cb.setChecked(bool(self.cfg.get("auto_new", True)))
+            self.auto_cb.toggled.connect(self._auto_toggled)
+            form.addWidget(self.auto_cb, 1, 0, 1, 3)
+            outer.addWidget(box)
+
+            bottom = QtWidgets.QHBoxLayout()
+            self.status = QtWidgets.QLabel("")
+            self.status.setStyleSheet("color: gray")
+            bottom.addWidget(self.status, 1)
+            reload_btn = QtWidgets.QPushButton(make_icon("view-refresh"), "Neu einlesen")
+            reload_btn.clicked.connect(self.reload)
+            bottom.addWidget(reload_btn)
+            close_btn = QtWidgets.QPushButton(make_icon("window-close"), "Schließen")
+            close_btn.clicked.connect(self.close)
+            bottom.addWidget(close_btn)
+            outer.addLayout(bottom)
+
+            self.reload()
+
+        # ---- Aufbau ------------------------------------------------------
+        def _icon_button(self, vm):
+            btn = QtWidgets.QToolButton()
+            btn.setIconSize(QtCore.QSize(32, 32))
+            btn.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+            btn.setToolTip("Icon wählen")
+            menu = QtWidgets.QMenu(btn)
+            if vm is not None:
+                menu.addAction(make_icon("edit-find"), "Logo der Distribution suchen …",
+                               partial(self._suggest, vm))
+                menu.addSeparator()
+            menu.addAction(make_icon("preferences-desktop-icons"),
+                           "Symbol aus dem Icon-Theme …",
+                           partial(self._pick_theme_icon, vm))
+            menu.addAction(make_icon("image-x-generic"), "Bilddatei …",
+                           partial(self._pick_file_icon, vm))
+            if vm is not None:
+                menu.addSeparator()
+                menu.addAction("Standard-Icon verwenden", partial(self._set_icon, vm, ""))
+            btn.setMenu(menu)
+            return btn
+
+        def reload(self):
+            try:
+                self.cfg = sync(load_config())
+                vms = sorted(self.cfg["vms"], key=str.lower)
+                err = None
+            except Exception as e:  # noqa: BLE001
+                self.cfg = load_config()
+                vms = sorted(self.cfg["vms"], key=str.lower)
+                err = str(e)
+
+            inner = QtWidgets.QWidget()
+            grid = QtWidgets.QGridLayout(inner)
+            grid.setColumnStretch(1, 1)
+            self.rows = {}
+            if not vms:
+                grid.addWidget(QtWidgets.QLabel("Keine VMs gefunden."), 0, 0)
+            for i, vm in enumerate(vms):
+                entry = self.cfg["vms"][vm]
+                btn = self._icon_button(vm)
+                cb = QtWidgets.QCheckBox(vm)
+                cb.setChecked(bool(entry.get("enabled")))
+                cb.toggled.connect(partial(self._enabled_toggled, vm))
+                hint = QtWidgets.QLabel("")
+                hint.setStyleSheet("color: gray")
+                grid.addWidget(btn, i, 0)
+                grid.addWidget(cb, i, 1)
+                grid.addWidget(hint, i, 2)
+                self.rows[vm] = (btn, hint)
+            grid.setRowStretch(len(vms) + 1, 1)
+            self.area.setWidget(inner)
+            self._refresh_icons()
+            if err:
+                self._show_error(err)
+            else:
+                self.status.setText(f"{len(vms)} VM(s) gefunden")
+
+        def _refresh_icons(self):
+            default = self.cfg.get("default_icon") or DEFAULT_CONFIG["default_icon"]
+            self.default_btn.setIcon(make_icon(default))
+            self.default_btn.setToolTip(f"Standard-Icon: {default}")
+            for vm, (btn, hint) in self.rows.items():
+                own = self.cfg["vms"].get(vm, {}).get("icon", "")
+                btn.setIcon(make_icon(own or default))
+                btn.setToolTip(own or f"Standard ({default})")
+                hint.setText("" if own else "Standard")
+
+        # ---- Änderungen --------------------------------------------------
+        def _apply(self, change):
+            """Frische Konfiguration laden, Änderung anwenden, speichern, abgleichen."""
+            cfg = load_config()
+            change(cfg)
+            save_config(cfg)
+            try:
+                self.cfg = sync(cfg)
+                self.status.setText("Gespeichert ✓")
+            except Exception as e:  # noqa: BLE001
+                self.cfg = cfg
+                self._show_error(str(e))
+            self._refresh_icons()
+
+        def _enabled_toggled(self, vm, checked):
+            self._apply(lambda c: c["vms"].setdefault(vm, {"icon": ""})
+                        .__setitem__("enabled", bool(checked)))
+
+        def _auto_toggled(self, checked):
+            self._apply(lambda c: c.__setitem__("auto_new", bool(checked)))
+
+        def _set_icon(self, vm, icon):
+            if vm is None:
+                self._apply(lambda c: c.__setitem__(
+                    "default_icon", icon or DEFAULT_CONFIG["default_icon"]))
+            else:
+                self._apply(lambda c: c["vms"].setdefault(vm, {"enabled": True})
+                            .__setitem__("icon", icon))
+
+        def _suggest(self, vm):
+            dlg = SuggestDialog(self, vm)
+            if dlg.exec() and dlg.result_icon:
+                self._set_icon(vm, dlg.result_icon)
+
+        def _pick_theme_icon(self, vm):
+            name = ""
+            if shutil.which("kdialog"):
+                r = subprocess.run(["kdialog", "--geticon", "Applications"],
+                                   capture_output=True, text=True)
+                name = r.stdout.strip()
+            else:
+                name, ok = QtWidgets.QInputDialog.getText(
+                    self, "Icon-Name",
+                    "Name eines Symbols aus dem Icon-Theme\n"
+                    "(z. B. computer, distributor-logo-archlinux, debian-logo):")
+                name = name.strip() if ok else ""
+            if name:
+                self._set_icon(vm, name)
+
+        def _pick_file_icon(self, vm):
+            start = "/usr/share/icons" if os.path.isdir("/usr/share/icons") else os.path.expanduser("~")
+            path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, "Icon-Datei wählen", start,
+                "Bilder (*.png *.svg *.svgz *.xpm *.ico *.jpg *.jpeg);;Alle Dateien (*)")
+            if path:
+                self._set_icon(vm, path)
+
+        def _show_error(self, msg):
+            self.status.setText("Fehler – siehe Meldung")
+            QtWidgets.QMessageBox.warning(
+                self, APP_TITLE, f"libvirt konnte nicht abgefragt werden:\n\n{msg}")
+
+    app = QtWidgets.QApplication(sys.argv)
+    app.setApplicationName(APP)
+    app.setDesktopFileName(APP)
+    w = Window()
+    w.show()
+    return app.exec()
+
+
+# --------------------------------------------------------------------------
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "gui"
+    if cmd == "gui":
+        return gui()
+    if cmd == "sync":
+        try:
+            sync()
+        except Exception as e:  # noqa: BLE001
+            print(f"{APP}: {e}", file=sys.stderr)
+            return 1
+        return 0
+    if cmd == "watch":
+        return watch()
+    if cmd == "start" and len(argv) > 2:
+        return start_vm(argv[2]) or 0
+    if cmd == "suggest" and len(argv) > 2:
+        return cmd_suggest(argv[2])
+    if cmd in ("--version", "version"):
+        print(f"{APP} {VERSION}")
+        return 0
+    print(__doc__.strip())
+    return 0 if cmd in ("-h", "--help", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
