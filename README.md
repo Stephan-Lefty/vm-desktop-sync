@@ -25,6 +25,12 @@
 >
 > vm-desktop-sync ist ein unabhängiges Projekt und gehört nicht zum virt-manager-Projekt.
 
+## So sieht es aus
+
+<p align="center">
+  <img src="assets/Icons-on-desktop.png" alt="VM-Icons auf dem Schreibtisch – jede VM mit dem Logo ihrer Distribution" width="800">
+</p>
+
 ## Was es macht
 
 - **Ein Icon pro VM auf dem Schreibtisch.** Doppelklick startet die VM (falls sie aus ist) und öffnet ihr Fenster in der Virtuellen Maschinenverwaltung.
